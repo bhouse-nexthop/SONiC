@@ -52,6 +52,7 @@
 | 0.12 | 2026-12-04 | Brad House (Nexthop) | Renovate's `pip-compile` manager regenerates a Python lock file with its source, so a security update no longer bumps the lock alone. A lock header joins each option to its value with `=`, the form Renovate reads. |
 | 0.13 | 2026-12-05 | Brad House (Nexthop) | The preset reads dependency files under test directories, so the Bazel test locks get updates. The lock header options Renovate rejects, and how lock file maintenance recompiles a Python lock. |
 | 0.14 | 2026-12-11 | Brad House (Nexthop) | Security updates of any version merge unattended, majors included, except those to patched modules (sonic-net/sonic-pipelines#281). Ordinary majors still wait for a reviewer. |
+| 0.15 | 2026-12-12 | Brad House (Nexthop) | The rule that lets Renovate merge security updates lives in the shared preset. A repository's own copy is redundant, and a new repository adds none. |
 
 ### 2. Scope
 
@@ -424,17 +425,21 @@ A custom manager on any other datasource has no advisory feed behind it. A relea
 
 A release branch depends on OSV. GitHub computes Dependabot alerts for the default branch only, and closes an alert once the default branch has the fix, even while a release branch still pins the vulnerable version. `osvVulnerabilityAlerts` has Renovate check each base branch's own versions against OSV, which carries the Go vulnerability database. A Go standard library fix reaches a release branch through its build container's Go, which follows the FIPS Go pin: the preset allows hand-pinned patch updates there, so the new Go patch appears on that branch's Dependency Dashboard for approval ([7.3](#73-hand-pinned-versions)).
 
-**The `automerge` label.** Renovate applies the `vulnerabilityAlerts` object to every security update with precedence over all package rules. That object sets the `security` label and the grouping in [7.4](#74-pull-request-grouping), and never `automerge`. A package rule adds `automerge` to security updates of any version:
+**The `automerge` label.** Renovate applies the `vulnerabilityAlerts` object to every security update with precedence over all package rules. That object sets the `security` label and the grouping in [7.4](#74-pull-request-grouping), and never `automerge`. The preset's rule labels security updates of any version `automerge`, and has Renovate merge them ([7.6](#76-approval-and-merge)):
 
 ```json
 {
   "vulnerabilityAlerts": { "enabled": true, "labels": ["security"] },
   "packageRules": [
     {
-      "description": "Security updates merge unattended, unless a repository marks the module patched-module. They are kept up to date with the base branch so Renovate can merge them; every other update is rebased only on a conflict, or when someone asks for it on the pull request or the dependency dashboard",
+      "description": "Security updates merge unattended, unless a repository marks the module patched-module. Renovate merges one itself on a later run, once every check on the head commit has passed, not only the required ones, and the renovate-approve app has approved the pull request. Reviewers are still assigned, so one that fails reaches them. They are kept up to date with the base branch so they can merge; every other update is rebased only on a conflict, or when someone asks for it on the pull request or the dependency dashboard",
       "matchJsonata": ["isVulnerabilityAlert = true and $not('patched-module' in addLabels)"],
       "addLabels": ["automerge"],
-      "rebaseWhen": "behind-base-branch"
+      "rebaseWhen": "behind-base-branch",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "assignAutomerge": true
     }
   ]
 }
@@ -452,19 +457,9 @@ Renovate truncates a pull request body that would be too long, which a long secu
 
 #### 7.6 Approval and merge
 
-Renovate cannot approve its own pull requests. Which ones merge unattended is decided in `renovate.json` ([7.5](#75-branch-policy)), and Renovate merges them itself, with the approval of the [`renovate-approve`](https://github.com/apps/renovate-approve) app.
+Renovate cannot approve its own pull requests. Which ones merge unattended is decided in the Renovate configuration ([7.5](#75-branch-policy)), and Renovate merges them itself, with the approval of the [`renovate-approve`](https://github.com/apps/renovate-approve) app.
 
-**Renovate merges.** Each repository adds a rule that matches exactly what the preset labels `automerge`:
-
-```json
-{
-  "matchJsonata": ["isVulnerabilityAlert = true and $not('patched-module' in addLabels)"],
-  "automerge": true,
-  "automergeType": "pr",
-  "platformAutomerge": false,
-  "assignAutomerge": true
-}
-```
+**Renovate merges.** The rule in the preset that adds the `automerge` label ([7.5](#75-branch-policy)) also sets `automerge: true`, with the settings below. A new repository adds nothing.
 
 | Setting | Reason |
 |---------|--------|
@@ -472,9 +467,18 @@ Renovate cannot approve its own pull requests. Which ones merge unattended is de
 | `platformAutomerge: false` | GitHub's native auto-merge waits only for the base branch's required checks, and many branches require little more than `EasyCLA`. With it off, Renovate merges on a later run, and only once every check on the head commit has passed. A check still running, or none at all, holds the merge |
 | `assignAutomerge: true` | Renovate otherwise requests no reviewers on a pull request it intends to merge, and one that fails would reach nobody |
 
-The `renovate-approve` app approves the pull request, which satisfies a branch's review requirement. It approves only a pull request the Renovate bot opened whose body says `**Automerge**: Enabled`, and it does so when the pull request opens. It is therefore installed on the whole organization: a Renovate pull request a reviewer has to merge says `Disabled` and is never approved. A pull request opened before its repository's rule merged gets no approval, and waits for a reviewer, or for Renovate to open it again. When a push dismisses its approval, the app approves again only if the Renovate bot made the push.
+| Repository | Its own rule for these updates |
+|------------|--------------------------------|
+| New | None |
+| One that adopted Renovate with its own copy of the rule | That copy, limited to `patch` and `minor` updates. It sets what the preset sets for those updates, so it is redundant and harmless |
+| One that must not merge unattended | A rule with the preset's `matchJsonata` that sets `automerge: false` |
+| `sonic-buildimage` | A copy of the preset's rule for security updates of any version, with `ignoreTests: true` and `rebaseWhen: conflicted` added (sonic-net/sonic-buildimage#31625). CI there runs 10 to 13 hours and `master` moves every few hours, so a rebase each time `master` moves cancels the run; `master` does not require a branch to be up to date. With `ignoreTests`, Renovate tries to merge on each run once `renovate-approve` has approved, and GitHub refuses the merge until the required checks pass, so an optional check such as `ms_conflict` does not hold it |
 
-Nothing bypasses branch protection, so GitHub enforces every required check and every ruleset as for any other pull request. Renovate does not merge a branch someone else has pushed to, and such a push dismisses the approval where the branch dismisses stale reviews. The rule repeats the preset's condition rather than matching the label, and the two change together.
+A new repository adds no copy of the preset's rule. A repository's rules apply after the preset's, so an existing copy keeps that repository's patch and minor security updates merging even if the preset turns `automerge` off. A rule that sets `automerge: false` leaves the `automerge` label, so while the merge robot keeps its Renovate support, the robot still merges the pull request in a repository it scans ([14](#14-openaction-items) item 4).
+
+The `renovate-approve` app approves the pull request, which satisfies a branch's review requirement. It approves only a pull request the Renovate bot opened whose body says `**Automerge**: Enabled`, and it does so when the pull request opens. It is therefore installed on the whole organization: a Renovate pull request a reviewer has to merge says `Disabled` and is never approved. A pull request opened before a rule set `automerge` for it gets no approval, and waits for a reviewer, or for Renovate to open it again. When a push dismisses its approval, the app approves again only if the Renovate bot made the push.
+
+Nothing bypasses branch protection, so GitHub enforces every required check and every ruleset as for any other pull request. Renovate does not merge a branch someone else has pushed to, and such a push dismisses the approval where the branch dismisses stale reviews.
 
 **Release branches that restrict pushes.** A classic rule that restricts who can push to a branch applies to merging a pull request into it. `sonic-mgmt-framework`'s `20[0-9]*` rule allows only `sonic-automation` and `sonic-release-managers`, so GitHub would refuse Renovate's merge even after `renovate-approve` approved it. Each such rule adds the Renovate app to the actors allowed to push ([9.5](#95-setup-steps)). That gives Renovate merge rights on the branch, which its configuration limits to security updates (R3, R5), and each branch's release manager agrees to it before the app is added ([14](#14-openaction-items)).
 
@@ -610,7 +614,7 @@ Shipped images are covered. Each official image's SBOM is published beside it an
 | 5 | Remaining owned repositories, and the `202611` branch |
 | 6 | Python managers, after the pip build hook releases the pins an install's requirements rule out |
 
-The Go repositories come first because they need no custom manager. Each repository adds the rule that lets Renovate merge ([7.6](#76-approval-and-merge)) once `renovate-approve` is installed, in its own change or in the one that adds its `renovate.json`.
+The Go repositories come first because they need no custom manager. A repository gets the rule that lets Renovate merge ([7.6](#76-approval-and-merge)) from the preset, with the `renovate.json` that extends it. `renovate-approve` is installed before the first of those merges ([9.5](#95-setup-steps)).
 
 ### 8. SAI API
 
@@ -707,10 +711,14 @@ The preset:
       "enabled": false
     },
     {
-      "description": "Security updates merge unattended, unless a repository marks the module patched-module. They are kept up to date with the base branch so Renovate can merge them; every other update is rebased only on a conflict, or when someone asks for it on the pull request or the dependency dashboard",
+      "description": "Security updates merge unattended, unless a repository marks the module patched-module. Renovate merges one itself on a later run, once every check on the head commit has passed, not only the required ones, and the renovate-approve app has approved the pull request. Reviewers are still assigned, so one that fails reaches them. They are kept up to date with the base branch so they can merge; every other update is rebased only on a conflict, or when someone asks for it on the pull request or the dependency dashboard",
       "matchJsonata": ["isVulnerabilityAlert = true and $not('patched-module' in addLabels)"],
       "addLabels": ["automerge"],
-      "rebaseWhen": "behind-base-branch"
+      "rebaseWhen": "behind-base-branch",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "assignAutomerge": true
     },
     {
       "description": "FIPS Go is published by SONiC; open only on dashboard approval",
@@ -729,7 +737,7 @@ The preset:
 }
 ```
 
-This is the file committed to `sonic-pipelines`. Its `description` names this document. Each Go repository adds `ignoreDeps` for the `go` directive, and a rule and a `vulnerabilityAlerts.groupName` for its patched modules ([7.3](#73-hand-pinned-versions)). A repository that builds against a `sonic-mgmt-common` checkout requires the published module, adds the `replace` in its build, and moves the pin weekly ([7.2](#72-native-managers)). Each Go repository adds the held-module check in [7.3](#73-hand-pinned-versions). Every repository adds the rule that lets Renovate merge ([7.6](#76-approval-and-merge)). Each Go repository's CI builds with the build container's Go only ([7.2](#72-native-managers)).
+This is the file committed to `sonic-pipelines`. Its `description` names this document. Each Go repository adds `ignoreDeps` for the `go` directive, and a rule and a `vulnerabilityAlerts.groupName` for its patched modules ([7.3](#73-hand-pinned-versions)). A repository that builds against a `sonic-mgmt-common` checkout requires the published module, adds the `replace` in its build, and moves the pin weekly ([7.2](#72-native-managers)). Each Go repository adds the held-module check in [7.3](#73-hand-pinned-versions). The rule that lets Renovate merge is the preset's, and a new repository adds no copy of it ([7.6](#76-approval-and-merge)). Each Go repository's CI builds with the build container's Go only ([7.2](#72-native-managers)).
 
 #### 9.5 Setup steps
 
@@ -742,7 +750,7 @@ This is the file committed to `sonic-pipelines`. Its `description` names this do
 | 5 | Organization administrator | On each branch Renovate targets whose protection restricts who can push, add the Renovate app to the actors allowed to push, once the branch's release manager agrees ([7.6](#76-approval-and-merge)) |
 | 6 | Each repository's administrators | Where a branch protection rule matches every branch, replace that rule with a branch ruleset that includes all branches, excludes `renovate/**`, the default branch and every branch with a classic rule of its own, keeps the same rules, and lets the repository admin role bypass where the wildcard rule did not apply to administrators, so Renovate can add commits to Renovate branches. A repository that keeps classic protection instead changes the wildcard rule's pattern to `[0-9]*`, and adds a rule naming each other branch that has to stay protected ([7.2](#72-native-managers)). Every existing ruleset that targets all branches also excludes `renovate/**` |
 | 7 | Organization administrator | Install the app at <https://github.com/apps/renovate> on all repositories, accepting the requested permissions, which include read access to Dependabot alerts, and close the onboarding pull requests without merging ([7.1](#71-installation-scope)). Install <https://github.com/apps/renovate-approve> on all repositories too ([7.6](#76-approval-and-merge)) |
-| 8 | Each repository's owners | Merge a `renovate.json` extending the preset, with the rule that lets Renovate merge, and the removal of `.github/dependabot.yml`. Where the build uses a `sonic-mgmt-common` checkout, the change requires the published module, adds the `replace` in the build and the weekly pin rule, and commits any package the repository imports that only a build step generated ([7.2](#72-native-managers)). In a Go repository, CI builds with the build container's Go only. In a Rust repository, the change commits any missing `Cargo.lock`, and CI builds with `--locked` and the build container's Rust ([7.2](#72-native-managers)). An Azure CI trigger that includes every branch excludes `renovate/*` ([7.2](#72-native-managers)) |
+| 8 | Each repository's owners | Merge a `renovate.json` extending the preset, with no copy of the preset's rule that lets Renovate merge ([7.6](#76-approval-and-merge)), and the removal of `.github/dependabot.yml`. Where the build uses a `sonic-mgmt-common` checkout, the change requires the published module, adds the `replace` in the build and the weekly pin rule, and commits any package the repository imports that only a build step generated ([7.2](#72-native-managers)). In a Go repository, CI builds with the build container's Go only. In a Rust repository, the change commits any missing `Cargo.lock`, and CI builds with `--locked` and the build container's Rust ([7.2](#72-native-managers)). An Azure CI trigger that includes every branch excludes `renovate/*` ([7.2](#72-native-managers)) |
 | 9 | Each repository's owners | Close the open Dependabot pull requests once Renovate's Dependency Dashboard issue appears |
 
 Renovate opens nothing in a repository but its onboarding pull request until step 8. Steps 1 to 7 come first, so the first Renovate pull requests clear `EasyCLA`, reach their reviewers, and are approved when they open. A pull request Renovate opened before step 1 keeps its failed `EasyCLA` status until someone comments `/easycla` on it.
@@ -763,8 +771,9 @@ A later repository repeats steps 2 (the team's Read access), 3, 5, 6, 8 and 9, a
 
 | Action | Effect |
 |--------|--------|
-| Remove the `automerge` rule from the preset | The robot merges nothing. Renovate still merges where a repository's own rule allows it |
-| Remove a repository's Renovate merge rule, or uninstall `renovate-approve` | Renovate merges nothing in that repository, or anywhere |
+| Remove the `automerge` rule from the preset | A repository's own copy of the rule still merges the security updates it matches: patch and minor ones, and in `sonic-buildimage` any version. No other security update merges unattended, so a major one merges nowhere else. The weekly `sonic-mgmt-common` pin update still merges ([7.2](#72-native-managers)) |
+| Add a rule setting `automerge: false` to a repository's `renovate.json` ([7.6](#76-approval-and-merge)) | Renovate merges no security update in that repository. The robot still merges a labeled one there until its Renovate support is removed |
+| Uninstall `renovate-approve` | Renovate merges nothing anywhere |
 | Remove a repository's `renovate.json`, or remove the repository from the installation | Renovate ignores that repository |
 | Uninstall the app | Renovate stops everywhere |
 
@@ -792,7 +801,7 @@ No change. Nothing is added to the image.
 | A release branch's `sonic-mgmt-common` pin stays at the branch cut | A backport that imports a newer package shows as an artifact error on the branch's security updates, and the pin is moved by hand. See [7.2](#72-native-managers) |
 | The `go` directive is not updated | A standard library fix reaches SONiC through the build container's toolchain |
 | Renovate merges only on its next run | A security update merges some time after its last check passes, not at once |
-| `renovate-approve` approves a pull request only when it opens | One opened before its repository's merge rule waits for a reviewer, or for Renovate to open it again. See [7.6](#76-approval-and-merge) |
+| `renovate-approve` approves a pull request only when it opens | One opened before a rule set `automerge` for it waits for a reviewer, or for Renovate to open it again. See [7.6](#76-approval-and-merge) |
 | A security fix to a v0 Go module can change its API | Go treats a v0 minor bump as compatible, and labels it accordingly. Security updates take the lowest fixed version, and the build and tests gate the merge |
 | The FIPS Go pin depends on a SONiC FIPS build | Renovate lists the upstream patch release on the dashboard. The bump lands after SONiC publishes the package. A new Go minor is moved by hand, with `FIPS_GOLANG_MAIN_VERSION`. See [7.3](#73-hand-pinned-versions) |
 | A vulnerable crate held only in a `Cargo.lock` gets no security pull request | Renovate raises security updates only for the crates a `Cargo.toml` names. Lock file maintenance moves the crate on `master` within a week, after review. On a release branch it is updated by hand. See [7.2](#72-native-managers) |
@@ -864,7 +873,7 @@ Owners come from `CODEOWNERS` where a repository has one, and from the organizat
 | 2 | Create the `sonic-security-wg` team, as set out in [7.7](#77-reviewers) | Organization settings | Organization administrators, Security WG |
 | 3 | Give `renovate[bot]` the EasyCLA treatment `mssonicbld` has | EasyCLA configuration | SONiC Foundation EasyCLA administrators |
 | 4 | Remove the merge robot's Renovate support from `automation-pr-scan.yml`: the author filter, the check and commit evaluation, and the approval of waiting runs ([7.6](#76-approval-and-merge)) | `sonic-pipelines` | `sonic-pipelines` maintainers, Security WG |
-| 5 | Update the description of the preset's `automerge` rule, which still names the merge robot ([9.4](#94-renovate-configuration)) | `renovate/default.json` | `sonic-pipelines` maintainers |
+| 5 | Merge the preset's rule that labels security updates of any version `automerge` and lets Renovate merge them, whose description names Renovate as the merger ([7.5](#75-branch-policy), [7.6](#76-approval-and-merge)): sonic-net/sonic-pipelines#281 | `renovate/default.json` | `sonic-pipelines` maintainers |
 | 6 | Land the shared preset at `renovate/default.json` | `sonic-pipelines` | `sonic-pipelines` maintainers |
 | 7 | Add the release manager reviewer rule in [7.7](#77-reviewers) once the `release-manager-202611` team exists | `renovate/default.json` | Security WG, 202611 release manager |
 | 8 | Merge the pip build hook change, then the preset's Python managers (sonic-net/sonic-buildimage#30963, sonic-net/sonic-pipelines#262) | `src/sonic-build-hooks/`, `renovate/default.json` | `@sonic-net/sonic-build`, `sonic-pipelines` maintainers |
@@ -881,6 +890,6 @@ Owners come from `CODEOWNERS` where a repository has one, and from the organizat
 | 19 | Scan the build and test images, or record that they are accepted unscanned (G7) | `.azure-pipelines/` | `@sonic-net/sonic-build`, Security WG |
 | 20 | Apply the distribution's security updates in every image built on a base that is not Debian, starting with `docker-dash-engine` (G8) | `platform/vs/docker-dash-engine/Dockerfile.j2` | `@sonic-net/DASH-maintainer` |
 | 21 | Install the `renovate-approve` app on all `sonic-net` repositories ([7.6](#76-approval-and-merge)) | Organization settings | Organization administrators |
-| 22 | Add the Renovate merge rule to each repository ([7.6](#76-approval-and-merge)) | `renovate.json` | Each repository's owners |
+| 22 | Extend `sonic-buildimage`'s rule to security updates of any version, keeping `ignoreTests` and `rebaseWhen` ([7.6](#76-approval-and-merge)): sonic-net/sonic-buildimage#31625. It and sonic-net/sonic-pipelines#281 merge in either order | `renovate.json` | `sonic-buildimage` owners |
 | 23 | Move `sonic-gnmi` and `sonic-mgmt-framework` to the published `sonic-mgmt-common` pin and remove their `go.sum` workflows ([7.2](#72-native-managers)): sonic-net/sonic-gnmi#906, sonic-net/sonic-mgmt-framework#192. Then drop the `sonic-automation` review bypass on `sonic-mgmt-framework` `master`, and require branches there to be up to date again | `go.mod`, `Makefile`, `renovate.json`, repository settings | Each repository's owners |
 | 24 | Turn on the `pip-compile` manager, then write each lock header in the form Renovate reads ([7.2](#72-native-managers)): sonic-net/sonic-pipelines#270, sonic-net/sonic-pipelines#271 (read test directories); sonic-net/sonic-mgmt-common#319, sonic-net/sonic-mgmt-framework#214, sonic-net/sonic-gnmi#942, sonic-net/sonic-py-swsssdk#179, sonic-net/sonic-buildimage#31381, sonic-net/sonic-platform-daemons#1002, sonic-net/sonic-platform-common#839, sonic-net/sonic-snmpagent#407 | `renovate/default.json`, each repository's lock files | `sonic-pipelines` maintainers, each repository's owners |
